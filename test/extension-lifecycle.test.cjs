@@ -26,14 +26,18 @@ function fixture(t, initial = {}) {
   const settings = {
     inspect: key => ({ globalValue: globals[key] }),
     get: () => { throw new Error('Merged workspace settings must not be copied into global settings'); },
-    update: async (key, value) => { assert.ok(fs.existsSync(path.join(root, RECEIPT))); globals[key] = value; updates.push(key); },
+    update: async (key, value) => {
+      assert.ok(fs.existsSync(path.join(root, RECEIPT)));
+      if (initial.failWrite) throw new Error('write denied');
+      globals[key] = value; updates.push(key);
+    },
   };
   const vscode = {
     ConfigurationTarget: { Global: 1 },
     workspace: { getConfiguration: section => section === 'http' ? { get: () => initial.httpProxy || '' } : settings,
       onDidChangeConfiguration: fn => { preferenceListeners.push(fn); return { dispose() {} }; } },
     extensions: { getExtension: id => initial.remote && id === 'codeium.windsurf' ? undefined : ({ extensionPath: '/native', packageJSON: { main: 'main.js', version: 'test' } }) },
-    env: initial.remote ? { remoteName: 'ssh-remote' } : {},
+    env: initial.remote ? { remoteName: initial.remoteName || 'ssh-remote' } : {},
     commands: { registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; } },
     window: {
       createOutputChannel: () => ({ appendLine: value => logs.push(value), show() {}, dispose() {} }),
@@ -79,10 +83,13 @@ function fixture(t, initial = {}) {
     } },
   };
   let remoteDisposed = 0, remoteEnsured = 0;
-  if (initial.remote) overrides['./runtime/remote-tunnel.cjs'] = { installRemoteSupport: () => ({
-    ensureCurrentRemoteWindowTunnel: async () => { remoteEnsured++; return 39842; }, status: () => [],
+  if (initial.remote) overrides['./runtime/remote-tunnel.cjs'] = { installRemoteSupport: options => ({
+    ensureCurrentRemoteWindowTunnel: async () => { remoteEnsured++; return initial.tunnel ? initial.tunnel(options) : 39842; }, status: () => [],
     dispose: () => { remoteDisposed++; },
   }) };
+  if (initial.remoteFailure) overrides['./runtime/remote-tunnel.cjs'] = { installRemoteSupport() {
+    throw Object.assign(new Error('private details'), { code: 'remote_entry_unavailable' });
+  } };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, exports: module.exports, process,
     AbortController, AbortSignal, setInterval, clearInterval, setTimeout: (fn, _ms) => setTimeout(fn, 0), clearTimeout,
@@ -109,6 +116,121 @@ test('remote window starts a tunnel and disables its own lifecycle without nativ
   await f.commands.get('devinFusionByok.disable')();
   assert.equal(f.remoteCounts().remoteDisposed, 1);
   assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, undefined);
+});
+test('failed remote initialization never reports a connecting or ready tunnel or reverts shared settings', async t => {
+  const f = fixture(t, { remote: true, remoteFailure: true });
+  const active = await f.activate(f.context); await f.settle();
+  assert.equal(active.status().state, 'unavailable');
+  assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
+  assert.equal(f.updates.length, 0);
+  assert.ok(f.logs.some(line => line.includes('remote_entry_unavailable')));
+  assert.ok(!f.logs.some(line => line.includes('private details')));
+});
+const redirect = 'http://127.0.0.1:39842';
+const unavailable = async () => { throw new Error('remote_exec_unavailable'); };
+function failedRemote(t, overrides = {}) {
+  return fixture(t, { remote: true, remoteName: 'wsl', tunnel: unavailable,
+    globals: { agentEnv: { 'devin-cli': { WINDSURF_API_SERVER_URL: redirect, KEEP: 'user-value' } } },
+    state: { managedEnv: { WINDSURF_API_SERVER_URL: redirect, NO_PROXY: 'old' },
+      savedEnv: { WINDSURF_API_SERVER_URL: null, NO_PROXY: 'original' } }, ...overrides });
+}
+test('remote handshake gates the redirect and a later resolver event can retry after failure', async t => {
+  let reject, retry;
+  const f = fixture(t, { remote: true, tunnel: ({ onResolved }) => {
+    if (retry) return 39842;
+    retry = onResolved;
+    return new Promise((_, fail) => { reject = fail; });
+  } });
+  const active = await f.activate(f.context); await f.settle();
+  assert.equal(active.status().state, 'connecting');
+  assert.equal(f.updates.length, 0);
+  reject(new Error('unavailable')); await f.settle();
+  assert.equal(active.status().state, 'unavailable');
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.notices.length, 1);
+  retry(); await f.settle();
+  assert.equal(active.status().state, 'ready');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, redirect);
+});
+test('WSL failure restores only the legacy redirect, leaving model, backup and other keys intact', async t => {
+  const f = failedRemote(t);
+  const { readReceipt, remember, saveReceipt } = require('../src/lifecycle/owned-settings.cjs');
+  const r = readReceipt(f.root, f.context.extensionPath);
+  const model = 'fusion-dfbyok-selected';
+  f.globals.agentPreferences['devin-cli'].model = model;
+  remember(r, ['devin.acp.agentPreferences', 'devin-cli', 'model'], { exists: true, value: 'native-max' }, model);
+  saveReceipt(r);
+  const active = await f.activate(f.context); await f.settle();
+  assert.equal(active.status().state, 'unavailable');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, undefined);
+  assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
+  assert.equal(f.globals.agentPreferences['devin-cli'].model, model);
+  assert.equal(f.state.get('savedEnv').NO_PROXY, 'original');
+  assert.equal(f.state.get('managedEnv').NO_PROXY, 'old');
+  assert.deepEqual(readReceipt(f.root, f.context.extensionPath).changes, r.changes);
+  assert.deepEqual(f.updates, ['agentEnv']);
+});
+test('remote failure skips a redirect in use by another window, then restores its original value', async t => {
+  const f = failedRemote(t);
+  const { claimRedirect } = require('../src/lifecycle/remote-redirect.cjs');
+  const { readReceipt, remember, saveReceipt } = require('../src/lifecycle/owned-settings.cjs');
+  const r = readReceipt(f.root, f.context.extensionPath);
+  remember(r, ['devin.acp.agentEnv', 'devin-cli', 'WINDSURF_API_SERVER_URL'], { exists: true, value: 'https://original.example' }, redirect);
+  saveReceipt(r);
+  const release = claimRedirect(f.root);
+  await f.activate(f.context); await f.settle();
+  assert.equal(f.updates.length, 0);
+  assert.match(f.notices[0], /其他窗口/);
+  release();
+  f.watchers[0](); await f.settle();
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, 'https://original.example');
+});
+test('failed recovery preserves the receipt and reports failure; unowned and edited values are untouched', async t => {
+  const f = failedRemote(t, { failWrite: true });
+  await f.activate(f.context); await f.settle();
+  assert.match(f.notices[0], /未能恢复/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, RECEIPT))).changes.length, 1);
+  for (const other of [failedRemote(t, { state: {} }), failedRemote(t, { globals: { agentEnv: { 'devin-cli': { WINDSURF_API_SERVER_URL: 'https://user.example' } } } })]) {
+    await other.activate(other.context); await other.settle();
+    assert.deepEqual(other.updates, []);
+  }
+});
+test('a new window claiming the redirect during a settings write retains it and its backup', async t => {
+  const { claimRedirect, recoverRedirect } = require('../src/lifecycle/remote-redirect.cjs');
+  const f = failedRemote(t);
+  let release;
+  const settings = {
+    inspect: () => ({ globalValue: f.globals.agentEnv }),
+    update: async (_, value) => {
+      release ??= claimRedirect(f.root);
+      f.globals.agentEnv = value;
+    },
+  };
+  const result = await recoverRedirect({ context: f.context, settings, target: 1, url: redirect });
+  assert.equal(result, 'shared');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, redirect);
+  assert.equal(f.state.get('savedEnv').WINDSURF_API_SERVER_URL, null);
+  release();
+});
+test('a live tunnel loss restores only our redirect and waits for a fresh resolver event', async t => {
+  let events;
+  const f = fixture(t, { remote: true, tunnel: options => { events = options; return 39842; } });
+  const active = await f.activate(f.context); await f.settle();
+  assert.equal(active.status().state, 'ready');
+  events.onLost(); await f.settle();
+  assert.equal(active.status().state, 'unavailable');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, undefined);
+  assert.equal(f.remoteCounts().remoteEnsured, 1);
+  events.onResolved(); await f.settle();
+  assert.equal(active.status().state, 'ready');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, redirect);
+});
+test('a late tunnel success after unload never installs a redirect', async t => {
+  let ready;
+  const f = fixture(t, { remote: true, tunnel: () => new Promise(resolve => { ready = resolve; }) });
+  await f.activate(f.context); await f.settle();
+  await f.deactivate(); ready(39842); await f.settle();
+  assert.equal(f.updates.length, 0);
 });
 test('activation and home edits refresh the host catalog, and disabled/unloaded hooks stop injecting', async t => {
   const f = fixture(t); await f.activate(f.context);

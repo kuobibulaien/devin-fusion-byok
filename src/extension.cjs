@@ -17,6 +17,7 @@ const { installGoalContinue } = require('./runtime/goal-continue.cjs');
 const { createPickerRefresh } = require('./runtime/picker-refresh.cjs');
 const { createGoalController } = require('./runtime/goal-state.cjs');
 const { isHostDisabled } = require('./lifecycle/host-disabled.cjs');
+const { claimRedirect, recoverRedirect } = require('./lifecycle/remote-redirect.cjs');
 let stopNativeSync;
 let restoreOnHostDisable;
 let stopAutoContinue;
@@ -40,6 +41,9 @@ const RUNTIME_ERRORS = {
   newer_runtime: '另一窗口已加载更新版插件，请重新加载当前窗口。',
   control_unavailable: '无法验证本地连接服务的归属，请重新加载窗口后重试。',
   startup_failed: '本地连接服务启动失败，请查看状态日志。',
+  remote_support_unavailable: '未能确认远程窗口到本机的连接，请重新连接远程窗口。',
+  remote_redirect_shared: '远程连接失败。其他窗口仍在使用共享连接地址，请重新连接当前窗口。',
+  remote_restore_failed: '远程连接失败，原连接地址未能恢复。请检查 Devin 的 agentEnv 设置。',
   cancelled: '操作已取消。',
 };
 class RuntimeError extends Error {
@@ -172,20 +176,27 @@ async function activate(context) {
       return fallback && fs.existsSync(fallback) ? fallback : null;
     } catch { return null; }
   })();
-  let remoteSupport, acpInjection, remoteInstall, remoteGeneration = 0;
+  let remoteSupport, acpInjection, remoteInstall, remoteGeneration = 0, remoteState, releaseRedirect;
+  const remoteWindow = !nativeMain && !!vscode.env?.remoteName;
+  const serverUrl = 'http://127.0.0.1:' + PORT;
   const startRemoteSupport = () => {
     if (remoteInstall) return remoteInstall;
     remoteInstall = (async () => {
       const generation = remoteGeneration;
       if (!remoteSupport && (opensshMain || wslMain || nativeMain)) {
         try { remoteSupport = require('./runtime/remote-tunnel.cjs').installRemoteSupport({ vscode, nativeMainPath: nativeMain,
-          opensshMainPath: opensshMain, wslMainPath: wslMain, root, isEnabled: () => !activationDisposed && config().enabled !== false, log }); }
-        catch { log('remote-support-unavailable'); }
+          opensshMainPath: opensshMain, wslMainPath: wslMain, root, isEnabled: () => !activationDisposed && config().enabled !== false, log,
+          onResolved: () => { if (remoteWindow && generation === remoteGeneration) void run(ensureEnabled)(); },
+          onLost: () => { if (remoteWindow) void run(() => queueRemoteLoss(generation))(); } }); }
+        catch (error) {
+          const codes = ['remote_entry_unavailable', 'remote_api_unavailable', 'remote_ssh_hook_unavailable', 'remote_resolver_hook_unavailable'];
+          log('remote-support-unavailable', { code: codes.includes(error?.code) ? error.code : 'remote_api_unavailable' });
+        }
       }
-      if (nativeMain && remoteSupport && !acpInjection) {
+      if (nativeMain && !acpInjection) {
         try {
           const installed = await require('./runtime/acp-injection.cjs').installAcpInjection({ nativeMainPath: nativeMain,
-            apiServerUrl: 'http://127.0.0.1:' + PORT, resolveRemoteServerUrl: remoteSupport.resolveRemoteServerUrl, log });
+            apiServerUrl: serverUrl, resolveRemoteServerUrl: remoteSupport?.resolveRemoteServerUrl, log });
           if (generation !== remoteGeneration || activationDisposed || config().enabled === false) installed.dispose(); else acpInjection = installed;
         }
         catch { log('acp-injection-unavailable'); }
@@ -193,7 +204,11 @@ async function activate(context) {
     })().finally(() => { remoteInstall = undefined; });
     return remoteInstall;
   };
-  stopRemoteSupport = () => { remoteGeneration++; acpInjection?.dispose(); acpInjection = undefined; remoteSupport?.dispose(); remoteSupport = undefined; };
+  stopRemoteSupport = () => {
+    remoteGeneration++; remoteState = undefined;
+    releaseRedirect?.(); releaseRedirect = undefined;
+    acpInjection?.dispose(); acpInjection = undefined; remoteSupport?.dispose(); remoteSupport = undefined;
+  };
   if (config().enabled !== false) void startRemoteSupport();
   if (nativeMain) {
     try {
@@ -322,16 +337,52 @@ async function activate(context) {
     if (hostCatalog) context.subscriptions.push(hostCatalog);
   } catch { log('host-catalog-unavailable'); }
   let enableQueue = Promise.resolve();
-  const ensureEnabled = () => {
+  // Serialize a lost transport with pending activation writes. Only a new
+  // resolver event or an explicit enable should start another connection.
+  function queueRemoteLoss(generation) {
     const operation = enableQueue.then(() => {
+      if (activationDisposed || generation !== remoteGeneration || config().enabled === false || !connection) return;
+      connection.dispose(); connection = undefined;
+      stopNativeSync?.(); stopNativeSync = undefined; reconcileHalted = true;
+      releaseRedirect?.(); releaseRedirect = undefined;
+      return remoteFailure();
+    });
+    enableQueue = operation.catch(() => {});
+    return operation;
+  }
+  async function remoteFailure(error) {
+    remoteState = 'unavailable';
+    const generation = remoteGeneration;
+    let result;
+    try {
+      result = await recoverRedirect({ context, settings: vscode.workspace.getConfiguration('devin.acp'),
+        target: vscode.ConfigurationTarget.Global, url: serverUrl });
+    } catch {
+      log('remote-redirect-restore-failed');
+      throw new RuntimeError('remote_restore_failed');
+    }
+    if (generation !== remoteGeneration || activationDisposed) return;
+    log('remote-tunnel-unavailable', { redirect: result });
+    if (error instanceof RuntimeError && error.code !== 'remote_support_unavailable') throw error;
+    throw new RuntimeError(result === 'shared' ? 'remote_redirect_shared' : 'remote_support_unavailable');
+  }
+  const ensureEnabled = () => {
+    const operation = enableQueue.then(async () => {
       if (activationDisposed || config().enabled === false || connection) return;
-      return enable();
+      try { await enable(); }
+      finally {
+        if (!connection) {
+          releaseRedirect?.(); releaseRedirect = undefined;
+          if (remoteState === 'connecting') remoteState = 'unavailable';
+        }
+      }
     });
     enableQueue = operation.catch(() => {});
     return operation;
   };
   async function enable() {
     await startRemoteSupport();
+    if (activationDisposed || config().enabled === false) return;
     const generation = ++activationGeneration;
     runtimeWaitAbort?.abort();
     const waiting = new AbortController(); runtimeWaitAbort = waiting;
@@ -346,13 +397,24 @@ async function activate(context) {
       } });
     void upgrade.finally(() => { if (runtimeWaitAbort === waiting) runtimeWaitAbort = undefined; })
       .catch(error => { const code = safeError(error).code; if (code !== 'cancelled') log('runtime-upgrade-error', { code }); });
-    await Promise.race([upgrade, compatibleReady]);
-    if (generation !== activationGeneration || config().enabled === false) return;
+    const cancelled = () => generation !== activationGeneration || activationDisposed || config().enabled === false;
+    if (remoteWindow) remoteState = 'connecting';
+    try {
+      await Promise.race([upgrade, compatibleReady]);
+      if (cancelled()) return;
+      if (remoteWindow && await remoteSupport?.ensureCurrentRemoteWindowTunnel() !== PORT) throw new RuntimeError('remote_support_unavailable');
+    } catch (error) {
+      if (cancelled()) return;
+      if (!remoteWindow) throw error;
+      return remoteFailure(error);
+    }
+    if (cancelled()) return;
+    releaseRedirect ??= claimRedirect(root);
     reconcileHalted = false;
     const settings = vscode.workspace.getConfiguration('devin.acp');
     const existing = globalSetting(settings, 'agentEnv');
     const previous = { ...(existing['devin-cli'] || {}) };
-    const desired = { WINDSURF_API_SERVER_URL: 'http://127.0.0.1:' + PORT };
+    const desired = { WINDSURF_API_SERVER_URL: serverUrl };
     const saved = { ...context.globalState.get('savedEnv', {}) }, managed = context.globalState.get('managedEnv', {});
     const receipt = readReceipt(root, context.extensionPath);
     // Migrate this extension's experimental proxy settings without changing any
@@ -377,17 +439,15 @@ async function activate(context) {
     if (generation !== activationGeneration || config().enabled === false) return;
     await reconcilePreference();
     if (generation !== activationGeneration || config().enabled === false) return;
-    const native = vscode.extensions.getExtension('codeium.windsurf');
-    if (!native && vscode.env?.remoteName) {
-      let remoteState = 'connecting';
+    if (remoteWindow) {
+      remoteState = 'ready';
       connection = { get status() { return { state: remoteState, tunnels: remoteSupport?.status() || [] }; }, dispose() { remoteState = 'disposed'; } };
       startNativeSync();
       void hostCatalog?.refresh();
-      if (remoteSupport) void remoteSupport.ensureCurrentRemoteWindowTunnel().then(() => { if (remoteState !== 'disposed') remoteState = 'ready'; }, () => { if (remoteState !== 'disposed') { remoteState = 'unavailable'; log('remote-tunnel-unavailable'); } });
-      else remoteState = 'unavailable';
       log('activated-remote');
       return;
     }
+    const native = vscode.extensions.getExtension('codeium.windsurf');
     if (!native) throw new Error('未找到 Devin 原生扩展');
     const injected = await installLsInjection({ nativeMainPath: path.resolve(native.extensionPath, native.packageJSON.main),
       createBridge: port => createLsBridge(port, { getCatalog: catalog, log, onNativeModels: observeNativeModels }), log });
@@ -460,7 +520,8 @@ async function activate(context) {
     await saveFusionChoice(choice.uid);
     vscode.window.showInformationMessage('Fusion 模型已保存，请新建 Devin Local 会话。');
   })));
-  context.subscriptions.push(vscode.commands.registerCommand('devinFusionByok.status', () => { log('status', { runtime: connection?.status, models: config().providers.map(p => ({ name: p.name, models: p.models.length })) }); output.show(true); }));
+  const status = () => connection?.status || (remoteState && { state: remoteState, tunnels: [] });
+  context.subscriptions.push(vscode.commands.registerCommand('devinFusionByok.status', () => { log('status', { runtime: status(), models: config().providers.map(p => ({ name: p.name, models: p.models.length })) }); output.show(true); }));
   // Restores only the settings values this extension wrote and the user has not
   // changed since, using the receipt. Does not touch the plugin's own enabled flag.
   const restoreOwnedSettings = async () => {
@@ -610,8 +671,12 @@ async function activate(context) {
     return reconcilePreference();
   });
   if (preferenceSubscription) context.subscriptions.push(preferenceSubscription);
-  if (config().enabled !== false) await run(ensureEnabled)();
-  return { status: () => connection?.status, autoContinue: () => autoContinue?.status() };
+  if (config().enabled !== false) {
+    // getRemoteExecServer may await activation of all remote resolvers, including us.
+    if (remoteWindow) void run(ensureEnabled)();
+    else await run(ensureEnabled)();
+  }
+  return { status, autoContinue: () => autoContinue?.status() };
 }
 async function teardown() {
   try { goalController?.suspend({ reason: 'disabled' }); } catch {}
