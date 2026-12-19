@@ -68,8 +68,13 @@ async function installAcpInjection({ nativeMainPath, apiServerUrl, resolveRemote
         if (remote) {
           const receiver = this;
           return Promise.resolve().then(() => resolveRemoteServerUrl(connector.location)).then(value => {
-            const target = localServer(value);
             if (disposed || !entry.active) throw new Error('ACP remote injection disposed');
+            // An unavailable host API may leave this connector entirely native.
+            // Never pass through a stale redirect from an earlier handshake.
+            if (value === null && officialServer(request.params?._meta?.api_server_url)) {
+              return Reflect.apply(originalHandshake, receiver, args);
+            }
+            const target = localServer(value);
             entry.lastRemoteUrl = target;
             const changed = { ...request, params: { ...request.params,
               _meta: { ...request.params._meta, api_server_url: target } } };

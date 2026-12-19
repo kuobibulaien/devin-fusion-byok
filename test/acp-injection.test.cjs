@@ -179,6 +179,23 @@ test('remote authentication resolves a fresh owned URL on reconnect without touc
   handle.dispose();
 });
 
+test('missing remote support leaves official auth intact, never reuses a stale redirect', async () => {
+  const f = fixture();
+  let route = null;
+  const handle = await f.install({ resolveRemoteServerUrl: async () => route });
+  const connection = f.connector({ location: { kind: 'ssh', alias: 'box' } });
+  f.api.registerConnection(connection);
+  const input = auth();
+  await connection.sendHandshakeRequest(input);
+  assert.equal(f.requests[0].args[0], input);
+  assert.equal(handle.status.rewritten, 0);
+  route = LOCAL;
+  await connection.sendHandshakeRequest(input);
+  route = null;
+  await assert.rejects(connection.sendHandshakeRequest(auth(LOCAL)));
+  assert.equal(f.requests.length, 2);
+  handle.dispose();
+});
 test('remote tunnel errors and non-loopback destinations do not send credentials', async () => {
   const f = fixture();
   const handle = await f.install({ resolveRemoteServerUrl: async () => 'http://evil.example:41000' });
