@@ -42,6 +42,7 @@ function heartbeatPort(args) {
 
 /**
  * Route the current window's renderer LS client through an owned HTTP bridge.
+ * Returns null on hosts without the native LS API.
  * createBridge(originalPort) must return { port, close() }. The bridge remains
  * responsible for forwarding native validation headers and all unrelated RPCs.
  * No app files, auth state, settings, or process environment are changed here.
@@ -56,7 +57,11 @@ async function installLsInjection({ nativeMainPath, createBridge, log = () => {}
   const nativeRequire = createRequire(nativeMainPath);
   const http = nativeRequire('http');
   const api = nativeRequire('vscode').windsurfLanguageServer;
-  if (!api || typeof api.setPort !== 'function' || typeof http.request !== 'function') {
+  if (typeof api?.setPort !== 'function') {
+    report('ls injection unavailable');
+    return null;
+  }
+  if (typeof http.request !== 'function') {
     throw new Error('Native language-server injection API is unavailable');
   }
   if (api[INSTANCE]) return api[INSTANCE];

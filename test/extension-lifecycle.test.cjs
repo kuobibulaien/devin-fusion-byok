@@ -67,12 +67,14 @@ function fixture(t, initial = {}) {
       fusions: config.providers?.length ? { 'fusion-dfbyok-selected': { label: 'CPA Fusion' }, 'fusion-dfbyok-another': { label: 'CPA Fusion Alt' } } : {} }) },
     './runtime/native-models.cjs': { readNativeModels: options => nativeRead(options) },
     './runtime/host-catalog.cjs': { installHostCatalog: options => {
+      if (initial.noHostCatalog) return null;
       hostOptions = options;
       return { refresh: async () => { hostRefreshes++; }, dispose() {} };
     } },
     './runtime/backend.cjs': { runtimeIdentity: () => identity, controlFile: actualBackend.controlFile, PORT: 39842, MANAGEMENT_PROTOCOL: 1 },
     './runtime/bridge.cjs': { createLsBridge: async (_port, options) => { bridges.push(options); return { port: 4567, close() {} }; } },
     './runtime/ls-injection.cjs': { installLsInjection: async options => {
+      if (initial.noLsApi) return null;
       installed++; await options.createBridge(1234);
       if (injectionGate) { const gate = injectionGate; injectionGate = null; await gate; }
       return { status: { state: 'ready' }, dispose: async () => { disposed++; } };
@@ -245,6 +247,28 @@ test('activation and home edits refresh the host catalog, and disabled/unloaded 
   assert.equal(f.host().refreshes, 3);
   await f.deactivate();
   assert.equal(f.host().options.isEnabled(), false);
+});
+test('a local window without the LS API stays active through the host catalog', async t => {
+  const f = fixture(t, { noLsApi: true });
+  const active = await f.activate(f.context);
+  assert.deepEqual(f.notices, []);
+  assert.ok(f.logs.some(line => JSON.parse(line).event === 'activated'));
+  assert.equal(active.status().state, 'host-catalog');
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, redirect);
+  assert.ok(f.host().refreshes >= 1);
+  const before = f.logs.length;
+  f.watchers[0](); await f.settle();
+  assert.ok(!f.logs.slice(before).some(line => ['error', 'activated'].includes(JSON.parse(line).event)));
+  await f.commands.get('devinFusionByok.disable')();
+  assert.equal(f.globals.agentEnv['devin-cli'].WINDSURF_API_SERVER_URL, undefined);
+  assert.equal(f.globals.agentEnv['devin-cli'].KEEP, 'user-value');
+});
+test('a local window without either model API reports one activation failure', async t => {
+  const f = fixture(t, { noLsApi: true, noHostCatalog: true });
+  await f.activate(f.context);
+  assert.equal(f.notices.length, 1);
+  assert.ok(f.logs.some(line => JSON.parse(line).code === 'operation_failed'));
+  assert.ok(!f.logs.some(line => JSON.parse(line).event === 'activated'));
 });
 test('normal window unload restores its LS hook without reverting shared CLI environment', async t => {
   const f = fixture(t); await f.activate(f.context);
