@@ -19,7 +19,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture() {
+function fixture(vscode) {
   const requests = [];
   const setters = [];
   const paths = [];
@@ -50,7 +50,7 @@ function fixture() {
         paths.push(nativePath);
         return name => {
           if (name === 'http') return http;
-          if (name === 'vscode') return { windsurfLanguageServer: api };
+          if (name === 'vscode') return vscode ?? { windsurfLanguageServer: api };
           throw new Error(`Unexpected native module: ${name}`);
         };
       } };
@@ -330,6 +330,21 @@ test('invalid bridge ports are closed without redirecting the native LS', async 
     assert.equal(handle.status.state, 'error');
     await handle.dispose();
   }
+});
+
+for (const api of [undefined, {}]) {
+  test(`a host without ${api ? 'setPort' : 'windsurfLanguageServer'} leaves HTTP untouched`, async () => {
+    const f = fixture({ windsurfLanguageServer: api });
+    assert.equal(await f.install(), null);
+    assert.equal(f.http.request, f.request);
+    assert.deepEqual(f.logs, ['ls injection unavailable']);
+  });
+}
+
+test('a missing HTTP request function still fails installation', async () => {
+  const f = fixture();
+  delete f.http.request;
+  await assert.rejects(f.install(), /Native language-server injection API is unavailable/);
 });
 
 test('unavailable or frozen native API fails without leaving a request hook installed', async () => {

@@ -452,10 +452,11 @@ async function activate(context) {
     const injected = await installLsInjection({ nativeMainPath: path.resolve(native.extensionPath, native.packageJSON.main),
       createBridge: port => createLsBridge(port, { getCatalog: catalog, log, onNativeModels: observeNativeModels }), log });
     if (generation !== activationGeneration || config().enabled === false || activationDisposed) {
-      try { await injected.dispose(); } catch {}
+      try { await injected?.dispose(); } catch {}
       return;
     }
-    connection = injected;
+    if (!injected && !hostCatalog) throw new Error('Native model catalog API is unavailable');
+    connection = injected || { status: Object.freeze({ state: 'host-catalog' }), dispose: async () => {} };
     startNativeSync();
     void hostCatalog?.refresh();
     log('activated', { nativeVersion: native.packageJSON.version, storage: root });

@@ -2,6 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const path = require('node:path');
 const { restartApp, relaunchScript, appBundle } = require('../src/runtime/app-restart.cjs');
 const { createPanelController } = require('../src/panel/controller.cjs');
 
@@ -25,7 +27,28 @@ test('restart spawns a detached helper before quitting', async () => {
   const spawn = (file, args, options) => { calls.push(['spawn', file, options.detached]); return { unref() { calls.push(['unref']); } }; };
   assert.equal(await restartApp({ vscode, spawn, platform: 'darwin' }), '/Applications/Devin.app');
   assert.deepEqual(calls, [['spawn', '/bin/sh', true], ['unref'], ['command', 'workbench.action.quit']]);
-  await assert.rejects(restartApp({ vscode, spawn, platform: 'linux' }), /restart_unsupported/);
+});
+
+test('Windows spawns and detaches the Node relaunch helper before quitting', async () => {
+  const calls = [];
+  const execPath = 'C:\\Program Files\\Devin\\Devin.exe', env = { VSCODE_PID: '456' };
+  const vscode = { commands: { executeCommand: async command => calls.push(['command', command]) } };
+  const spawn = (...args) => { calls.push(['spawn', ...args]); return { pid: 123, unref() { calls.push(['unref']); } }; };
+  assert.equal(await restartApp({ vscode, spawn, platform: 'win32', execPath, mainPid: 456, env }), execPath);
+  assert.deepEqual(calls, [['spawn', execPath, [path.resolve(__dirname, '../src/runtime/relaunch-helper.cjs'), '456', execPath], {
+    detached: true, stdio: 'ignore', windowsHide: true, env: { VSCODE_PID: '456', ELECTRON_RUN_AS_NODE: '1' },
+  }], ['unref'], ['command', 'workbench.action.quit']]);
+});
+
+test('Windows never quits when the relaunch helper fails to start', async () => {
+  const child = new EventEmitter();
+  const vscode = { commands: { executeCommand: assert.fail } };
+  await assert.rejects(restartApp({ vscode, spawn: () => child, platform: 'win32' }), /restart_failed/);
+  child.emit('error', new Error('spawn failed'));
+});
+
+test('Linux restart remains unsupported', async () => {
+  await assert.rejects(restartApp({ spawn: assert.fail, platform: 'linux' }), /restart_unsupported/);
 });
 
 function panelHarness(choice, restartApp) {
